@@ -1563,8 +1563,10 @@ async def send_to_topic(
 async def client_to_topic(message: types.Message) -> None:
     user = message.from_user
     thread_id = await get_or_create_topic(user)
+    # Пересилаємо (а не копіюємо), щоб у групі було видно
+    # «Переслано від <ім'я клієнта>» — одразу зрозуміло, хто пише.
     try:
-        await bot.copy_message(
+        await bot.forward_message(
             chat_id=GROUP_CHAT_ID,
             from_chat_id=message.chat.id,
             message_id=message.message_id,
@@ -1573,7 +1575,7 @@ async def client_to_topic(message: types.Message) -> None:
     except TelegramBadRequest as e:
         if _topic_gone(e):
             thread_id = await get_or_create_topic(user, force_new=True)
-            await bot.copy_message(
+            await bot.forward_message(
                 chat_id=GROUP_CHAT_ID,
                 from_chat_id=message.chat.id,
                 message_id=message.message_id,
