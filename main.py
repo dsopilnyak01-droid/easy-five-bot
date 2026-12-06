@@ -4,6 +4,8 @@ import urllib.parse
 import requests
 import re
 import html
+import sqlite3
+import time
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
@@ -23,7 +25,27 @@ MANAGER_USERNAME = os.getenv("MANAGER_USERNAME")
 LEADS_WEBHOOK_URL = os.getenv("LEADS_WEBHOOK_URL")
 MAKE_BOT_WEBHOOK_URL = os.getenv("MAKE_BOT_WEBHOOK_URL")
 
-GROUP_CHAT_ID = -5233088810
+# ID групи менеджерів. Береться з Railway (змінна GROUP_CHAT_ID).
+# Якщо змінної немає — працює стара група, як раніше.
+GROUP_CHAT_ID = int(os.getenv("GROUP_CHAT_ID", "-5233088810"))
+
+# Де бот зберігає «клієнт -> його гілка».
+# На Railway підключіть Volume з шляхом /data.
+DATA_DIR = os.getenv(
+    "DATA_DIR",
+    "/data" if os.path.isdir("/data") else ".",
+)
+
+# Режим гілок вмикається сам, якщо в групі увімкнені «Гілки».
+FORUM = {"on": False}
+
+
+def legacy_mode(_message=None) -> bool:
+    return not FORUM["on"]
+
+
+def forum_mode(_message=None) -> bool:
+    return FORUM["on"]
 
 
 if not BOT_TOKEN:
@@ -550,11 +572,30 @@ async def start(
         + (f"\n{site_info.rstrip()}" if site_info else "")
     )
 
-    await bot.send_message(
-        GROUP_CHAT_ID,
-        text,
-        parse_mode="HTML",
-    )
+    if FORUM["on"]:
+        topic_title = (
+            site["work_type"]
+            if site and site["work_type"]
+            else lead_id
+        )
+        thread_id = await get_or_create_topic(
+            user,
+            source=lead_id,
+            title_hint=topic_title,
+            announce=False,
+        )
+        await send_to_topic(
+            thread_id,
+            user,
+            text,
+            parse_mode="HTML",
+        )
+    else:
+        await bot.send_message(
+            GROUP_CHAT_ID,
+            text,
+            parse_mode="HTML",
+        )
 
     asyncio.create_task(
         send_lead(
@@ -714,6 +755,7 @@ def is_not_broadcast_draft(message: types.Message) -> bool:
     F.chat.id == GROUP_CHAT_ID,
     F.reply_to_message,
     is_not_broadcast_draft,
+    legacy_mode,
 )
 async def reply_to_user(
     message: types.Message
@@ -852,6 +894,7 @@ async def reply_to_user(
 @dp.message(
     Command("broadcast"),
     F.chat.id == GROUP_CHAT_ID,
+    legacy_mode,
 )
 async def broadcast_command(
     message: types.Message
@@ -927,6 +970,7 @@ async def cancel_broadcast(
     F.chat.id == GROUP_CHAT_ID,
     F.text,
     is_broadcast_draft,
+    legacy_mode,
 )
 async def capture_broadcast_text(
     message: types.Message
@@ -1305,6 +1349,10 @@ async def forward_to_group(
 
     user = message.from_user
 
+    if FORUM["on"]:
+        await client_to_topic(message)
+        return
+
     username = (
         f"@{user.username}"
         if user.username
@@ -1351,6 +1399,407 @@ async def forward_to_group(
             from_chat_id=message.chat.id,
             message_id=message.message_id,
         )
+
+
+
+# =========================================================
+# ГІЛКИ: КОЖЕН КЛІЄНТ — ОКРЕМА ГІЛКА В ГРУПІ
+# =========================================================
+
+_db = None
+
+
+def db() -> sqlite3.Connection:
+    global _db
+    if _db is None:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _db = sqlite3.connect(
+            os.path.join(DATA_DIR, "easyfive_bot.db"),
+            check_same_thread=False,
+        )
+        _db.execute(
+            "CREATE TABLE IF NOT EXISTS topics ("
+            "user_id INTEGER PRIMARY KEY, "
+            "thread_id INTEGER NOT NULL, "
+            "source TEXT, "
+            "created INTEGER)"
+        )
+        _db.execute(
+            "CREATE TABLE IF NOT EXISTS meta ("
+            "k TEXT PRIMARY KEY, v TEXT)"
+        )
+        _db.commit()
+    return _db
+
+
+def meta_get(k: str) -> str | None:
+    row = db().execute(
+        "SELECT v FROM meta WHERE k=?", (k,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def meta_set(k: str, v: str) -> None:
+    db().execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+        (k, v),
+    )
+    db().commit()
+
+
+def topic_of_user(user_id: int) -> int | None:
+    row = db().execute(
+        "SELECT thread_id FROM topics WHERE user_id=?",
+        (user_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def user_of_topic(thread_id: int) -> int | None:
+    row = db().execute(
+        "SELECT user_id FROM topics WHERE thread_id=?",
+        (thread_id,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def save_topic(user_id: int, thread_id: int, source: str) -> None:
+    db().execute(
+        "INSERT OR REPLACE INTO topics "
+        "(user_id, thread_id, source, created) VALUES (?, ?, ?, ?)",
+        (user_id, thread_id, source, int(time.time())),
+    )
+    db().commit()
+
+
+# Кольори іконок гілок (дозволені Telegram)
+TOPIC_COLORS = {
+    "site": 0x6FB9F0,       # синій — сайт
+    "insta": 0xFF93B2,      # рожевий — реклама Instagram
+    "other": 0xFFD67E,      # жовтий — інше
+}
+
+_topic_locks: dict[int, asyncio.Lock] = {}
+
+
+def topic_color(source: str) -> int:
+    if source.startswith(SITE_SOURCE):
+        return TOPIC_COLORS["site"]
+    if source == "Бот трафік":
+        return TOPIC_COLORS["insta"]
+    return TOPIC_COLORS["other"]
+
+
+async def get_or_create_topic(
+    user: types.User,
+    source: str | None = None,
+    title_hint: str | None = None,
+    force_new: bool = False,
+    announce: bool = True,
+) -> int:
+    lock = _topic_locks.setdefault(user.id, asyncio.Lock())
+    async with lock:
+        if not force_new:
+            existing = topic_of_user(user.id)
+            if existing:
+                return existing
+
+        source = source or user_leads.get(user.id, "unknown")
+        name = user.full_name or "Клієнт"
+        if user.username:
+            name += f" @{user.username}"
+        hint = title_hint or source
+        title = f"{name} · {hint}" if hint else name
+        title = title[:120]
+
+        topic = await bot.create_forum_topic(
+            chat_id=GROUP_CHAT_ID,
+            name=title,
+            icon_color=topic_color(source),
+        )
+        thread_id = topic.message_thread_id
+        save_topic(user.id, thread_id, source)
+
+        if announce:
+            username = (
+                f"@{user.username}" if user.username else "немає username"
+            )
+            await bot.send_message(
+                GROUP_CHAT_ID,
+                f"👤 <b>{html.escape(user.full_name)}</b> "
+                f"({html.escape(username)})\n"
+                f"🆔 ID: <code>{user.id}</code>\n"
+                f"📣 Джерело: {html.escape(source)}",
+                parse_mode="HTML",
+                message_thread_id=thread_id,
+            )
+        return thread_id
+
+
+def _topic_gone(e: Exception) -> bool:
+    t = str(e).lower()
+    return "thread" in t or "topic" in t
+
+
+async def send_to_topic(
+    thread_id: int,
+    user: types.User,
+    text: str,
+    **kw,
+) -> None:
+    try:
+        await bot.send_message(
+            GROUP_CHAT_ID, text, message_thread_id=thread_id, **kw
+        )
+    except TelegramBadRequest as e:
+        if not _topic_gone(e):
+            raise
+        new_id = await get_or_create_topic(user, force_new=True)
+        await bot.send_message(
+            GROUP_CHAT_ID, text, message_thread_id=new_id, **kw
+        )
+
+
+async def client_to_topic(message: types.Message) -> None:
+    user = message.from_user
+    thread_id = await get_or_create_topic(user)
+    try:
+        await bot.copy_message(
+            chat_id=GROUP_CHAT_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            message_thread_id=thread_id,
+        )
+    except TelegramBadRequest as e:
+        if _topic_gone(e):
+            thread_id = await get_or_create_topic(user, force_new=True)
+            await bot.copy_message(
+                chat_id=GROUP_CHAT_ID,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                message_thread_id=thread_id,
+            )
+        else:
+            # Те, що не копіюється (напр. опитування) — описом
+            await bot.send_message(
+                GROUP_CHAT_ID,
+                f"➡️ {html.escape(extract_message_content(message))}",
+                parse_mode="HTML",
+                message_thread_id=thread_id,
+            )
+
+
+async def ensure_broadcast_topic() -> int:
+    saved = meta_get("broadcast_thread")
+    if saved:
+        return int(saved)
+    topic = await bot.create_forum_topic(
+        chat_id=GROUP_CHAT_ID,
+        name="📣 Розсилка",
+        icon_color=0xFB6F5F,
+    )
+    meta_set("broadcast_thread", str(topic.message_thread_id))
+    await bot.send_message(
+        GROUP_CHAT_ID,
+        "📣 <b>Тут робимо розсилки.</b>\n\n"
+        "Надішліть сюди текст (або фото з підписом) — "
+        "бот покаже кнопки «Розіслати» / «Скасувати».\n"
+        "Отримають усі клієнти з таблиці.",
+        parse_mode="HTML",
+        message_thread_id=topic.message_thread_id,
+    )
+    return topic.message_thread_id
+
+
+def broadcast_thread_id() -> int | None:
+    v = meta_get("broadcast_thread")
+    return int(v) if v else None
+
+
+def is_human_content(message: types.Message) -> bool:
+    if not message.from_user or message.from_user.is_bot:
+        return False
+    if message.text and message.text.startswith("/"):
+        return False
+    return bool(
+        message.text
+        or message.photo
+        or message.document
+        or message.video
+        or message.voice
+        or message.audio
+        or message.animation
+        or message.sticker
+        or message.video_note
+    )
+
+
+# ---------- /id: показати ID групи ----------
+
+@dp.message(Command("id"))
+async def chat_id_cmd(message: types.Message) -> None:
+    await message.reply(
+        f"ID цього чату: <code>{message.chat.id}</code>\n"
+        f"Гілки: {'увімкнені ✅' if message.chat.is_forum else 'вимкнені'}",
+        parse_mode="HTML",
+    )
+
+
+# ---------- Розсилка через гілку «📣 Розсилка» ----------
+
+# message_id у гілці розсилки -> True (очікує підтвердження)
+forum_pending: dict[int, bool] = {}
+
+
+@dp.message(
+    F.chat.id == GROUP_CHAT_ID,
+    forum_mode,
+    lambda m: bool(
+        m.message_thread_id
+        and m.message_thread_id == broadcast_thread_id()
+    ),
+)
+async def forum_broadcast_draft(message: types.Message) -> None:
+    if not is_human_content(message):
+        return
+    forum_pending[message.message_id] = True
+    kb = types.InlineKeyboardMarkup(
+        inline_keyboard=[[
+            types.InlineKeyboardButton(
+                text="✅ Розіслати всім",
+                callback_data=f"fbc_ok:{message.message_id}",
+            ),
+            types.InlineKeyboardButton(
+                text="❌ Скасувати",
+                callback_data=f"fbc_no:{message.message_id}",
+            ),
+        ]]
+    )
+    await message.reply(
+        "⚠️ Це повідомлення буде відправлено ВСІМ клієнтам із таблиці. "
+        "Розіслати?",
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data.startswith("fbc_no:"))
+async def forum_broadcast_cancel(callback: types.CallbackQuery) -> None:
+    mid = int(callback.data.split(":")[1])
+    forum_pending.pop(mid, None)
+    await callback.message.edit_text("❌ Розсилку скасовано.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("fbc_ok:"))
+async def forum_broadcast_confirm(callback: types.CallbackQuery) -> None:
+    global broadcast_running
+    mid = int(callback.data.split(":")[1])
+    if not forum_pending.pop(mid, None):
+        await callback.answer("Ця розсилка вже неактуальна.", show_alert=True)
+        return
+    if broadcast_running:
+        forum_pending[mid] = True
+        await callback.answer("Розсилка вже виконується.", show_alert=True)
+        return
+    broadcast_running = True
+    await callback.answer()
+    status = callback.message
+    try:
+        await status.edit_text("⏳ Отримую список клієнтів із таблиці...")
+        users = await get_broadcast_users()
+        if not users:
+            await status.edit_text(
+                "❌ Не вдалося отримати клієнтів із Google Sheets."
+            )
+            return
+        await status.edit_text(f"🚀 Розсилка почалась. Клієнтів: {len(users)}")
+        sent = blocked = errors = 0
+        for u in users:
+            tid = u.get("telegram_id")
+            try:
+                cid = int(tid)
+            except (TypeError, ValueError):
+                errors += 1
+                continue
+            for attempt in range(2):
+                try:
+                    await bot.copy_message(
+                        chat_id=cid,
+                        from_chat_id=GROUP_CHAT_ID,
+                        message_id=mid,
+                    )
+                    sent += 1
+                    await update_user_status(tid, "✅ Активний")
+                    break
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(e.retry_after + 1)
+                    continue
+                except TelegramForbiddenError:
+                    blocked += 1
+                    await update_user_status(tid, "🚫 Заблокував бота")
+                    break
+                except TelegramBadRequest:
+                    errors += 1
+                    await update_user_status(tid, "⚠️ Недоступний")
+                    break
+                except Exception as e:
+                    print("Broadcast error", tid, e)
+                    errors += 1
+                    break
+            await asyncio.sleep(0.08)
+        await status.edit_text(
+            "✅ Розсилку завершено!\n\n"
+            f"👥 Всього в базі: {len(users)}\n"
+            f"✅ Відправлено: {sent}\n"
+            f"🚫 Заблокували бота: {blocked}\n"
+            f"⚠️ Інші помилки: {errors}"
+        )
+    except Exception as e:
+        print("Forum broadcast fatal:", e)
+        try:
+            await status.edit_text(f"❌ Помилка розсилки:\n{e}")
+        except Exception:
+            pass
+    finally:
+        broadcast_running = False
+
+
+# ---------- Відповідь менеджера в гілці -> клієнту ----------
+
+@dp.message(
+    F.chat.id == GROUP_CHAT_ID,
+    forum_mode,
+    F.message_thread_id,
+)
+async def topic_to_client(message: types.Message) -> None:
+    if not is_human_content(message):
+        return
+    client_id = user_of_topic(message.message_thread_id)
+    if not client_id:
+        return
+    try:
+        await bot.copy_message(
+            chat_id=client_id,
+            from_chat_id=GROUP_CHAT_ID,
+            message_id=message.message_id,
+        )
+        try:
+            await bot.set_message_reaction(
+                chat_id=GROUP_CHAT_ID,
+                message_id=message.message_id,
+                reaction=[types.ReactionTypeEmoji(emoji="👍")],
+            )
+        except Exception:
+            pass
+        asyncio.create_task(update_user_status(client_id, "✅ Активний"))
+    except TelegramForbiddenError:
+        await message.reply("🚫 Не відправлено: клієнт заблокував бота.")
+        asyncio.create_task(update_user_status(client_id, "🚫 Заблокував бота"))
+    except TelegramBadRequest as e:
+        await message.reply(f"⚠️ Не вдалося відправити:\n{e}")
+    except Exception as e:
+        print("Topic reply error:", e)
+        await message.reply(f"❌ Помилка: {e}")
 
 
 # =========================================================
@@ -1406,6 +1855,22 @@ async def contacts_cmd(
 async def main() -> None:
 
     print("🤖 Bot started")
+
+    try:
+        chat = await bot.get_chat(GROUP_CHAT_ID)
+        FORUM["on"] = bool(getattr(chat, "is_forum", False))
+    except Exception as e:
+        print("Cannot read group:", e)
+
+    if FORUM["on"]:
+        db()
+        try:
+            await ensure_broadcast_topic()
+        except Exception as e:
+            print("Broadcast topic error:", e)
+        print(f"🧵 Режим гілок увімкнено. Дані: {DATA_DIR}")
+    else:
+        print("💬 Звичайний режим групи (без гілок)")
 
     await dp.start_polling(
         bot
