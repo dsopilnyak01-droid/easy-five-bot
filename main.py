@@ -590,6 +590,7 @@ async def start(
             text,
             parse_mode="HTML",
         )
+        await post_to_leads(text, topic_of_user(user.id) or thread_id)
     else:
         await bot.send_message(
             GROUP_CHAT_ID,
@@ -1613,6 +1614,54 @@ async def ensure_broadcast_topic() -> int:
     return topic.message_thread_id
 
 
+async def ensure_leads_topic() -> int:
+    saved = meta_get("leads_thread")
+    if saved:
+        return int(saved)
+    topic = await bot.create_forum_topic(
+        chat_id=GROUP_CHAT_ID,
+        name="🆕 Ліди",
+        icon_color=0x8EEE98,
+    )
+    meta_set("leads_thread", str(topic.message_thread_id))
+    await bot.send_message(
+        GROUP_CHAT_ID,
+        "🆕 <b>Тут збираються всі нові ліди.</b>\n"
+        "Під кожним — кнопка, що відкриває чат із клієнтом.",
+        parse_mode="HTML",
+        message_thread_id=topic.message_thread_id,
+    )
+    return topic.message_thread_id
+
+
+def topic_link(thread_id: int) -> str:
+    cid = str(GROUP_CHAT_ID)
+    cid = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
+    return f"https://t.me/c/{cid}/{thread_id}"
+
+
+async def post_to_leads(text: str, thread_id: int) -> None:
+    try:
+        leads = await ensure_leads_topic()
+        kb = types.InlineKeyboardMarkup(
+            inline_keyboard=[[
+                types.InlineKeyboardButton(
+                    text="💬 Відкрити чат з клієнтом",
+                    url=topic_link(thread_id),
+                )
+            ]]
+        )
+        await bot.send_message(
+            GROUP_CHAT_ID,
+            text,
+            parse_mode="HTML",
+            message_thread_id=leads,
+            reply_markup=kb,
+        )
+    except Exception as e:
+        print("Leads topic error:", e)
+
+
 def broadcast_thread_id() -> int | None:
     v = meta_get("broadcast_thread")
     return int(v) if v else None
@@ -1866,6 +1915,10 @@ async def main() -> None:
 
     if FORUM["on"]:
         db()
+        try:
+            await ensure_leads_topic()
+        except Exception as e:
+            print("Leads topic error:", e)
         try:
             await ensure_broadcast_topic()
         except Exception as e:
