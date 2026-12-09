@@ -355,6 +355,46 @@ def site_source_label(site: dict) -> str:
     )
 
 
+# =========================================================
+# БЕЗКОШТОВНА ПЕРЕВІРКА (лід-магніт)
+#
+#   t.me/Easy_Five_bot?start=check            -> «Перевірка»
+#   t.me/Easy_Five_bot?start=check-tiktok     -> «Перевірка · tiktok»
+# Перевірку робить менеджер у гілці клієнта.
+# =========================================================
+
+CHECK_SOURCE = "Перевірка"
+
+
+def parse_check_lead(lead_id: str) -> str | None:
+    """Повертає підпис джерела для ліда-перевірки або None."""
+
+    parts = lead_id.split("-", 1)
+    if parts[0] != "check":
+        return None
+    tag = parts[1].strip() if len(parts) > 1 else ""
+    return CHECK_SOURCE + (f" · {tag}" if tag else "")
+
+
+async def show_check_cta(message: types.Message) -> None:
+
+    text = (
+        "Привіт! 👋 Це EasyFive 🧡\n\n"
+        "🔍 <b>Безкоштовно перевіримо твою роботу перед здачею:</b>\n"
+        "🤖 скільки тексту схоже на ШІ\n"
+        "📊 унікальність (плагіат)\n"
+        "📐 оформлення за ДСТУ / методичкою\n"
+        "📋 чи відповідає робота вимогам\n\n"
+        "Надішли сюди одним-двома повідомленнями:\n"
+        "• файл роботи (Word або PDF)\n"
+        "• методичку чи вимоги (якщо є)\n"
+        "• свій вуз і дату здачі\n\n"
+        "Менеджер надішле результат тут, у цьому чаті ⏳"
+    )
+
+    await message.answer(text, parse_mode="HTML")
+
+
 async def show_site_cta(
     message: types.Message,
     site: dict,
@@ -533,7 +573,14 @@ async def start(
 
     site_info = ""
 
-    if site:
+    check = None if site else parse_check_lead(lead_id)
+
+    if check:
+        source = check
+        site_info = "🔍 <b>Хоче безкоштовну перевірку роботи</b>\n"
+        user_leads[user.id] = source
+        await show_check_cta(message)
+    elif site:
         # У таблицю — лише походження
         source = SITE_SOURCE
         # Менеджеру в групу — подробиці замовлення
@@ -574,7 +621,9 @@ async def start(
 
     if FORUM["on"]:
         topic_title = (
-            site["work_type"]
+            "🔍 Перевірка"
+            if check
+            else site["work_type"]
             if site and site["work_type"]
             else lead_id
         )
